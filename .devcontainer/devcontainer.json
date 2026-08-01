@@ -1,0 +1,25 @@
+{
+  "name": "Observability Practical Lab",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": true
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "timonwong.shellcheck",
+        "redhat.vscode-yaml"
+      ]
+    }
+  },
+  "portsAttributes": {
+    "8300-8399": {
+      "label": "Observability lab",
+      "onAutoForward": "silent"
+    }
+  },
+  "remoteUser": "vscode"
+}

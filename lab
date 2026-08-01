@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly root_dir
+readonly image_config="${root_dir}/config/images.env"
+readonly lab_label="cloudsprocket.lab=observability"
+readonly network_name="opl-net"
+readonly port_min=8300
+readonly port_max=8399
+readonly minimum_free_kb=$((5 * 1024 * 1024))
+
+fail() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+load_image_config() {
+  [[ -f "${image_config}" ]] || fail "Image configuration is missing: ${image_config}"
+  # The file is maintained in this repository and contains simple NAME=value pairs.
+  # shellcheck source=config/images.env
+  source "${image_config}"
+  : "${PROMETHEUS_IMAGE:?}" "${GRAFANA_IMAGE:?}" "${LOKI_IMAGE:?}" "${ALLOY_IMAGE:?}"
+  : "${VALKEY_IMAGE:?}" "${POSTGRES_IMAGE:?}" "${ALERTMANAGER_IMAGE:?}"
+  readonly PROMETHEUS_IMAGE GRAFANA_IMAGE LOKI_IMAGE ALLOY_IMAGE
+  readonly VALKEY_IMAGE POSTGRES_IMAGE ALERTMANAGER_IMAGE
+}
+
+require_docker_cli() {
+  command -v docker >/dev/null 2>&1 \
+    || fail 'Docker was not found. Install Docker Engine or Docker Desktop, then try again.'
+}
+
+require_daemon() {
+  require_docker_cli
+  if ! docker info >/dev/null 2>&1; then
+    local context
+    context="$(docker context show 2>/dev/null || true)"
+    if [[ "${context}" == desktop-* ]]; then
+      fail 'Docker Desktop is not reachable. Start Docker Desktop and wait until the engine is ready.'
+    fi
+    fail 'The Docker daemon is not reachable. Start the Docker Engine service and try again.'
+  fi
+}
+
+network_label() {
+  docker network inspect --format '{{index .Labels "cloudsprocket.lab"}}' \
+    "${network_name}" 2>/dev/null || true
+}
+
+ensure_network() {
+  if docker network inspect "${network_name}" >/dev/null 2>&1; then
+    [[ "$(network_label)" == 'observability' ]] \
+      || fail "Network ${network_name} already exists without the ${lab_label} ownership label. Rename or remove it yourself."
+    printf 'Network %s is ready.\n' "${network_name}"
+    return
+  fi
+
+  docker network create --label "${lab_label}" "${network_name}" >/dev/null
+  printf 'Created labelled network %s.\n' "${network_name}"
+}
+
+ensure_image() {
+  local image="$1"
+  if docker image inspect "${image}" >/dev/null 2>&1; then
+    printf 'Base image %s is already available.\n' "${image}"
+    return
+  fi
+
+  printf 'Pulling base image %s. This is needed only on the first run.\n' "${image}"
+  docker pull "${image}"
+}
+
+remove_labelled_containers() {
+  local ids=() id
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] && ids+=("${id}")
+  done < <(docker container ls --all --quiet --filter "label=${lab_label}")
+  if (( ${#ids[@]} == 0 )); then
+    printf 'No labelled lab containers to remove.\n'
+    return
+  fi
+  docker container rm --force "${ids[@]}" >/dev/null
+  printf 'Removed %s labelled lab container(s).\n' "${#ids[@]}"
+}
+
+remove_labelled_networks() {
+  local ids=() id
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] && ids+=("${id}")
+  done < <(docker network ls --quiet --filter "label=${lab_label}")
+  if (( ${#ids[@]} == 0 )); then
+    printf 'No labelled lab networks to remove.\n'
+    return
+  fi
+  docker network rm "${ids[@]}" >/dev/null
+  printf 'Removed %s labelled lab network(s).\n' "${#ids[@]}"
+}
+
+remove_labelled_volumes() {
+  local ids=() id
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] && ids+=("${id}")
+  done < <(docker volume ls --quiet --filter "label=${lab_label}")
+  if (( ${#ids[@]} == 0 )); then
+    printf 'No labelled lab volumes to remove.\n'
+    return
+  fi
+  docker volume rm "${ids[@]}" >/dev/null
+  printf 'Removed %s labelled lab volume(s).\n' "${#ids[@]}"
+}
+
+remove_labelled_images() {
+  local raw_ids=() ids=() id seen
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] && raw_ids+=("${id}")
+  done < <(docker image ls --all --quiet --filter "label=${lab_label}")
+  if (( ${#raw_ids[@]} == 0 )); then
+    printf 'No labelled lab images to remove.\n'
+    return
+  fi
+  # macOS ships bash 3.2, where expanding an empty array under set -u fails,
+  # so build the deduplicated list defensively.
+  seen=''
+  for id in "${raw_ids[@]}"; do
+    case " ${seen} " in
+      *" ${id} "*) continue ;;
+    esac
+    seen="${seen} ${id}"
+    ids+=("${id}")
+  done
+  docker image rm --force "${ids[@]}" >/dev/null 2>&1 || true
+  printf 'Removed %s labelled lab image(s).\n' "${#ids[@]}"
+}
+
+format_bytes() {
+  local bytes="${1:-0}"
+  awk -v b="${bytes}" 'BEGIN {
+    split("B KiB MiB GiB TiB", unit, " ")
+    i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    printf "%.2f %s", b, unit[i]
+  }'
+}
+
+start_lab() {
+  doctor_or_fail
+  printf '\nPreparing the observability workspace...\n'
+  ensure_network
+  # The stack itself arrives in PR 2. This alpha prepares the labelled
+  # workspace so the safety contract is provable before anything runs in it.
+  printf '\nWorkspace ready.\n'
+  printf 'The observability stack lands in a later alpha; run ./lab status to see what exists.\n'
+}
+
+stop_lab() {
+  require_daemon
+  printf 'Stopping labelled lab containers only.\n'
+  remove_labelled_containers
+}
+
+reset_lab() {
+  require_daemon
+  printf 'Removing only resources carrying %s.\n' "${lab_label}"
+  remove_labelled_containers
+  remove_labelled_networks
+  remove_labelled_volumes
+  remove_labelled_images
+  printf 'Shared upstream images and BuildKit cache were left untouched.\n\n'
+  ensure_network
+}
+
+show_status() {
+  require_daemon
+  printf 'Observability Practical Lab status\n\n'
+
+  if docker network inspect "${network_name}" >/dev/null 2>&1; then
+    printf 'Baseline network: ready (%s)\n\n' "${network_name}"
+  else
+    printf 'Baseline network: not ready; run ./lab up\n\n'
+  fi
+
+  local rows
+  rows="$(docker container ls --all --filter "label=${lab_label}" \
+    --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true)"
+  if [[ -n "${rows}" ]]; then
+    printf 'Labelled containers:\n%s\n\n' "${rows}"
+  else
+    printf 'Labelled containers: none\n\n'
+  fi
+
+  local image_ids=() image_id size total=0
+  while IFS= read -r image_id; do
+    [[ -n "${image_id}" ]] && image_ids+=("${image_id}")
+  done < <(docker image ls --all --quiet --filter "label=${lab_label}")
+  if (( ${#image_ids[@]} > 0 )); then
+    for image_id in "${image_ids[@]}"; do
+      size="$(docker image inspect --format '{{.Size}}' "${image_id}")"
+      [[ "${size}" =~ ^[0-9]+$ ]] && total=$((total + size))
+    done
+  fi
+  printf 'Labelled image sizes: %s across %s image reference(s)\n' \
+    "$(format_bytes "${total}")" "${#image_ids[@]}"
+}
+
+port_holder() {
+  local port="$1" name owner
+  while IFS=$'\t' read -r name owner; do
+    [[ -n "${name}" ]] || continue
+    printf '%s\t%s' "${name}" "${owner}"
+    return 0
+  done < <(docker container ls --format '{{.Names}}\t{{index .Labels "cloudsprocket.lab"}}' \
+    --filter "publish=${port}" 2>/dev/null)
+  return 1
+}
+
+doctor() {
+  local failures=0
+  printf 'Observability Practical Lab doctor\n\n'
+
+  if command -v docker >/dev/null 2>&1; then
+    printf 'PASS  Docker CLI is installed.\n'
+  else
+    printf 'FAIL  Docker was not found. Install Docker Engine or Docker Desktop.\n'
+    printf '\nDoctor found 1 blocking problem(s).\n'
+    return 1
+  fi
+
+  if docker info >/dev/null 2>&1; then
+    printf 'PASS  Docker daemon %s is reachable.\n' \
+      "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo 'unknown')"
+  else
+    printf 'FAIL  Docker Engine is not reachable. Start the Docker service and try again.\n'
+    failures=$((failures + 1))
+  fi
+
+  if docker compose version >/dev/null 2>&1; then
+    printf 'PASS  Docker Compose plugin %s is available.\n' \
+      "$(docker compose version --short 2>/dev/null || echo 'unknown')"
+  else
+    printf 'FAIL  The Docker Compose plugin was not found. Install Compose v2.\n'
+    failures=$((failures + 1))
+  fi
+
+  local free_kb
+  free_kb="$(df -Pk "${root_dir}" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ "${free_kb}" =~ ^[0-9]+$ ]] && (( free_kb >= minimum_free_kb )); then
+    printf 'PASS  The workspace drive has at least 5 GiB free.\n'
+  else
+    printf 'WARN  Less than 5 GiB free on the workspace drive. Image pulls may fail.\n'
+  fi
+
+  local port holder conflict=0
+  for port in "${port_min}" $((port_min + 1)) $((port_min + 2)) $((port_min + 3)); do
+    if holder="$(port_holder "${port}")"; then
+      local holder_name holder_owner
+      holder_name="${holder%%$'\t'*}"
+      holder_owner="${holder##*$'\t'}"
+      if [[ "${holder_owner}" != 'observability' ]]; then
+        printf 'FAIL  Port %s is held by container %s (unlabelled). Stop it before using this lab.\n' \
+          "${port}" "${holder_name}"
+        conflict=1
+      fi
+    fi
+  done
+  if (( conflict == 0 )); then
+    printf 'PASS  Ports %s-%s are available or already owned by this lab.\n' "${port_min}" "${port_max}"
+  else
+    failures=$((failures + 1))
+  fi
+
+  local stale
+  stale="$(docker container ls --all --filter "label=${lab_label}" \
+    --filter 'status=exited' --format '{{.Names}}' 2>/dev/null || true)"
+  if [[ -n "${stale}" ]]; then
+    printf 'WARN  Labelled containers are stopped. Run ./lab up to recover or ./lab reset for a clean state.\n'
+  else
+    printf 'PASS  No stale labelled containers were found.\n'
+  fi
+
+  if [[ "${CODESPACES:-}" == 'true' ]]; then
+    printf 'PASS  Codespaces Docker-in-Docker is isolated from your local Docker daemon.\n'
+    printf 'INFO  Personal accounts include 120 core-hours and 15 GB storage monthly. Stop the Codespace when finished.\n'
+  fi
+
+  printf '\n'
+  if (( failures == 0 )); then
+    printf 'Doctor found no blocking problems.\n'
+  else
+    printf 'Doctor found %s blocking problem(s).\n' "${failures}"
+  fi
+  return "${failures}"
+}
+
+doctor_or_fail() {
+  if ! doctor; then
+    fail 'Doctor found blocking problems. Fix the reported items, then run ./lab up.'
+  fi
+}
+
+not_yet() {
+  local verb="$1" arrives="$2"
+  fail "'${verb}' is reserved and arrives in ${arrives}. Run ./lab help to see what this alpha supports."
+}
+
+show_usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [argument]
+
+Commands:
+  up                 Prepare the labelled network for the lab
+  down               Stop and remove labelled lab containers only
+  reset              Recreate the clean baseline using label-only cleanup
+  status             Show lab containers and labelled image sizes
+  doctor             Check Docker, Compose, disk and ports
+  version            Print the lab version
+  help               Show this help
+
+Reserved, not available in this alpha:
+  check <exercise>   Run an exercise self-check
+  incident <name>    Inject a fault into the running stack
+  incidents          List available incidents
+  resolve            Clear every injected fault
+EOF
+}
+
+load_image_config
+command_name="${1:-help}"
+argument="${2:-}"
+
+case "${command_name}" in
+  up) start_lab ;;
+  down) stop_lab ;;
+  reset) reset_lab ;;
+  status) show_status ;;
+  doctor) doctor ;;
+  check) not_yet 'check' 'the exercises alpha' ;;
+  incident) not_yet 'incident' 'the incidents alpha' ;;
+  incidents) not_yet 'incidents' 'the incidents alpha' ;;
+  resolve) not_yet 'resolve' 'the incidents alpha' ;;
+  version) tr -d '\r\n' < "${root_dir}/VERSION"; printf '\n' ;;
+  help|-h|--help) show_usage ;;
+  *) fail "Unknown command '${command_name}'. Run ./lab help." ;;
+esac
