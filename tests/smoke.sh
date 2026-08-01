@@ -7,8 +7,8 @@ set -Eeuo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${root_dir}"
 
-readonly lab_label='cloudsprocket.lab=observability'
-readonly run_id="opl-smoke-$$-$(date +%s)"
+run_id="opl-smoke-$$-$(date +%s)"
+readonly run_id
 
 fail() {
   printf '\nSMOKE FAIL: %s\n' "$*" >&2
@@ -26,13 +26,19 @@ created_volumes=()
 cleanup() {
   local name
   for name in "${created_containers[@]:-}"; do
-    [[ -n "${name}" ]] && docker container rm --force "${name}" >/dev/null 2>&1 || true
+    if [[ -n "${name}" ]]; then
+      docker container rm --force "${name}" >/dev/null 2>&1 || true
+    fi
   done
   for name in "${created_networks[@]:-}"; do
-    [[ -n "${name}" ]] && docker network rm "${name}" >/dev/null 2>&1 || true
+    if [[ -n "${name}" ]]; then
+      docker network rm "${name}" >/dev/null 2>&1 || true
+    fi
   done
   for name in "${created_volumes[@]:-}"; do
-    [[ -n "${name}" ]] && docker volume rm "${name}" >/dev/null 2>&1 || true
+    if [[ -n "${name}" ]]; then
+      docker volume rm "${name}" >/dev/null 2>&1 || true
+    fi
   done
 }
 trap cleanup EXIT

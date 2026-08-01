@@ -326,7 +326,6 @@ EOF
 
 load_image_config
 command_name="${1:-help}"
-argument="${2:-}"
 
 case "${command_name}" in
   up) start_lab ;;
